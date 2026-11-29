@@ -343,9 +343,11 @@ async function play(kind, item) {
   showOSD();
 
   if (info.method === 'hls') {
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = info.url;
-    } else if (window.Hls && Hls.isSupported()) {
+    // hls.js wherever it runs: Chromium (the player's WebView2, Chrome, Edge)
+    // now says it plays HLS itself too, but its own player doesn't take the
+    // growing playlist of a conversion; only Safari, where hls.js can't run,
+    // gets the playlist directly
+    if (window.Hls && Hls.isSupported()) {
       current.hls = new Hls();
       // a playlist that isn't there yet (the converter is starting, or a
       // restarted session) is fatal to hls.js: load it again, a few times
@@ -358,6 +360,8 @@ async function play(kind, item) {
       });
       current.hls.loadSource(info.url);
       current.hls.attachMedia(video);
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = info.url;
     } else {
       alert('This browser cannot play HLS.');
       return stop();
