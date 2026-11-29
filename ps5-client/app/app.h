@@ -17,4 +17,7 @@ const char *app_heap_desc(void);
  * whole size, in MB. -1 if there is no such heap. */
 int app_heap_mb(long *inuse, long *system, long *cap);
 
+/* app_video_out is the video output SDL opened (-1 before it has). */
+int app_video_out(void);
+
 #endif

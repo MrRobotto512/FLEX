@@ -1,6 +1,6 @@
 # FLEX PS5 client
 
-Native homebrew player for a jailbroken PS5. C, SDL2 (video out, audio, controller), SDL2_ttf (text), FFmpeg (demux + CPU decode). It finds the server over UDP, lists the library and plays the `ps5` profile the server prepares (≤1080p H.264 + AAC) so software decoding keeps up.
+Native homebrew player for a jailbroken PS5. C, SDL2 (video out, audio, controller), SDL2_ttf (text), FFmpeg (demux + CPU decode). It finds the server over UDP, lists the library and plays the `ps5` profile the server prepares. As its own app it also uses the console's hardware decoder for 4K files and a 3840×2160 screen (see "Picture quality and 4K").
 
 The same sources build two ways: a payload (`build/FLEX.elf`) that websrv's Homebrew Launcher starts, and a PS5 app (`build/app/PPSA84840/`, see [As its own app](#as-its-own-app)) whose home-screen tile is FLEX itself.
 
@@ -74,7 +74,7 @@ The FLEX server must be running on the PC (`go run ./cmd/flexd` or the desktop a
 | Player | Square | picture shape: Original → 16:9 → 4:3 → 2.35:1 → Zoom → Stretch (remembered per movie/episode) |
 | Player | Triangle | upscaling on/off: the server scales SD and 720p video to 1080p (Lanczos + light sharpening, deinterlaced) before sending it; restarts the stream where you are; remembered for everything |
 | Player | L1 / R1 | volume down / up in 10 % steps, 0–200 % (hold to repeat; above 100 % boosts quiet files); remembered for everything |
-| Player | Options | picture panel: Up/Down picks Saturation (0–200 %), Brightness (−30…+30) or Contrast (50–150 %), Left/Right changes it (hold to repeat), Square resets it, Options or Circle closes; applied in the decoder's colour conversion, so it costs nothing; remembered for everything (`picture.txt`) |
+| Player | Options | picture panel: Up/Down picks Saturation (0–200 %), Brightness (−30…+30), Contrast (50–150 %) or, in the app, 4K sharpen (Off–100), Left/Right changes it (hold to repeat), Square resets it, Options or Circle closes; applied in the colour conversion, so it costs nothing; remembered for everything (`picture.txt`) |
 | Player | Circle | stop (progress is saved) |
 
 Seeks add up: the jump happens 0.7 s after the last press, with a progress bar showing the target. Direct-play files seek in place; a transcoded movie restarts its server session at the new time (a second or two).
@@ -83,7 +83,15 @@ The OSD's bottom line shows how playback keeps up: picture size (`3840x2160 → 
 
 ### Picture quality and 4K
 
-The console's video output through this SDL port is 1920×1080 only, and decoding is on the CPU (the SDK has no hardware decoder): 3 threads up to 720p, 4 up to 1080p, 8 above, leaving the rest of the console's 16 to the system. So 4K files are decoded in full and scaled down to 1080p with Lanczos on the video thread, which looks sharper than a 1080p file; SD and 720p are scaled up the same way; a picture already the screen's size only goes YUV to RGB; and the main thread only copies finished pictures. 4K HEVC 10-bit decodes in real time. The client tells the server what it decodes (`caps=`) and how fast its link measured (`max_kbps=`, kept in `link.txt`): files within that play as they are, everything else, including all HDR (the server tone maps it), is converted at the highest bitrate the link carries (see docs/api.md).
+**The app** (`make app`) has a 3840×2160 screen of its own and the console's hardware decoder (`app/hw4k.c`):
+
+- H.264 and HEVC above 1080p (8-bit, and 10-bit HEVC) are decoded by the hardware (libSceVideodec2; about 9 ms a 4K HEVC picture at 25 Mbit/s) and shown at their own size. The OSD says "hardware decode".
+- Everything else is decoded on the CPU as described below, then scaled to exactly twice its laid-out size on the way to the 4K screen: luma through a 4-tap Catmull-Rom filter after a sharpening step that never leaves the range of a pixel's neighbours (steeper edges, no halos), chroma bilinear. About 8 ms a frame on 8 threads. The picture panel's "4K sharpen" sets how much (default 50); Off sends the picture to the 1080p screen as before and leaves the scaling to the television.
+- The 4K screen is a second pair of buffers registered on SDL's video output, flipped while a picture plays; the menus stay on SDL's 1080p pair. The OSD is drawn by SDL into a texture and laid over the picture.
+- A file named `hw4k-off.txt` in `/data/homebrew/FLEX` keeps the hardware decoder out (4K files are then decoded on the CPU and scaled down as below).
+- Not there: HDR output (the server still tone maps HDR to 1080p), and anything but the nearest pixel when a hardware picture has to be fitted to another shape (Zoom, Stretch).
+
+**The payload build**, and the app's CPU path: the video output through this SDL port is 1920×1080, and decoding is on the CPU: 3 threads up to 720p, 4 up to 1080p, 8 above, leaving the rest of the console's 16 to the system. So 4K files are decoded in full and scaled down to 1080p with Lanczos on the video thread, which looks sharper than a 1080p file; SD and 720p are scaled up the same way; a picture already the screen's size only goes YUV to RGB; and the main thread only copies finished pictures. 4K HEVC 10-bit decodes in real time. The client tells the server what it decodes (`caps=`) and how fast its link measured (`max_kbps=`, kept in `link.txt`): files within that play as they are, everything else, including all HDR (the server tone maps it), is converted at the highest bitrate the link carries (see docs/api.md).
 
 `FLEX_PLAY_PROFILE=direct` (through websrv's `env=`) plays every file as it is, for measuring the decoder.
 
