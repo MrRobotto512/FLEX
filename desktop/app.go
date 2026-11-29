@@ -102,6 +102,7 @@ func NewApp() *App {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	a.log = openLog() // here, not earlier: a second FLEX.exe never gets this far
+	a.startWatcher()
 	a.settings = loadSettings()
 	a.startServer()
 	a.startTray()

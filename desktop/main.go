@@ -15,11 +15,17 @@ import (
 var assets embed.FS
 
 func main() {
-	minimized := false // started by the "Start with Windows" entry, or after an update
+	minimized := false // started by the "Start with Windows" entry, after an update or after a crash
 	args := os.Args[1:]
 	for i, a := range args {
 		if a == "--minimized" {
 			minimized = true
+		}
+		if a == watchFlag { // the crash watcher (watch.go): no window, no server
+			if i+1 < len(args) {
+				runWatcher(args[i+1])
+			}
+			return
 		}
 		if a == "--player" { // the full-screen player: its own process, no server
 			url := ""
