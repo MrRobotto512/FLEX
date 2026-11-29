@@ -1,5 +1,6 @@
 #ifdef FLEX_APP
 #include "app.h"
+#include "hw4k.h"
 #endif
 #include "player.h"
 #include "blackbox.h"
@@ -94,7 +95,7 @@ enum {
 static const struct {
     const char *name;
     int min, max, step, neutral;
-} pic_def[PIC_COUNT] = {{"Saturation", 0, 200, 5, 100}, {"Brightness", -30, 30, 2, 0}, {"Contrast", 50, 150, 5, 100}};
+} pic_def[PIC_COUNT] = {{"Saturation", 0, 200, 5, 100}, {"Brightness", -30, 30, 2, 0}, {"Contrast", 50, 150, 5, 100}, {"4K sharpen", 0, 100, 10, 50}};
 
 /* ---------- queues between the threads ---------- */
 
@@ -146,7 +147,7 @@ typedef struct {
     int laid_w, laid_h;                   /* what layout() last placed */
     SDL_atomic_t want_w, want_h;          /* size of the scaled frames (0: as decoded) */
     struct SwsContext *vsws;              /* video thread */
-    int vsws_key[10];
+    int vsws_key[11];
     volatile int pic[PIC_COUNT];          /* picture adjustments, read by the video thread */
     int adjusting, adj_row;               /* the picture panel is open; which line */
     int aspect;   /* ASPECT_* */
@@ -163,6 +164,16 @@ typedef struct {
     AVBufferPool *rgb_pool;      /* video thread: the converted pictures, reused (see to_display) */
     size_t rgb_pool_size;
     FrameQueue fq;
+#ifdef FLEX_APP
+    /* The app's 4K screen (hw4k.h). Pictures above 1080p come from the
+     * hardware decoder and go there as they are; CPU-decoded ones go there
+     * scaled up and sharpened while the panel's "4K sharpen" is above 0. */
+    int screen4k;         /* the 4K screen exists */
+    Hw4k *hw;             /* the hardware decoder, when this stream is its */
+    AVFrame *big;         /* the frame on the 4K screen; empty while the 1080p screen is in use */
+    SDL_Texture *osd_tex; /* the OSD drawn apart, to lay over the 4K picture */
+    Uint32 *osd_px;
+#endif
 
     /* seek request, main -> reader */
     SDL_mutex *seek_mu;
@@ -229,6 +240,38 @@ typedef struct {
 } Player;
 
 static double now_s(void) { return SDL_GetTicks() / 1000.0; }
+
+static int matrix(const AVFrame *f);
+static int full_range(const AVFrame *f);
+
+/* big_wanted: CPU-decoded pictures go to the 4K screen, scaled up there. */
+static int big_wanted(Player *p) {
+#ifdef FLEX_APP
+    return p->screen4k && !p->hw && p->pic[PIC_SHARPEN] > 0;
+#else
+    (void)p;
+    return 0;
+#endif
+}
+
+/* on_big: the 4K screen is showing the picture. */
+static int on_big(Player *p) {
+#ifdef FLEX_APP
+    return p->big && p->big->data[0];
+#else
+    (void)p;
+    return 0;
+#endif
+}
+
+/* pic_rows: the picture panel's rows; the last is the 4K screen's. */
+static int pic_rows(Player *p) {
+#ifdef FLEX_APP
+    if (p->screen4k) return PIC_COUNT;
+#endif
+    (void)p;
+    return PIC_COUNT - 1;
+}
 
 static double ms_since(Uint64 t0) {
     return (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
@@ -544,9 +587,18 @@ static void osd_text(Player *p, int slot, const char *text, int x, int y, int ri
 static const char *perf_text(Player *p) {
     if (!p->perf[0] || SDL_GetTicks() >= p->perf_next) {
         p->perf_next = SDL_GetTicks() + 1000;
-        char size[48];
-        if (p->src_w == p->tex_w && p->src_h == p->tex_h) snprintf(size, sizeof size, "%dx%d", p->tex_w, p->tex_h);
-        else snprintf(size, sizeof size, "%dx%d → %dx%d", p->src_w, p->src_h, p->tex_w, p->tex_h);
+        char size[96];
+        int tw = p->tex_w, th = p->tex_h;
+        const char *how = "";
+#ifdef FLEX_APP
+        if (on_big(p)) {
+            tw = p->hw ? 2 * p->dst.w : 2 * p->big->width;
+            th = p->hw ? 2 * p->dst.h : 2 * p->big->height;
+            how = p->hw ? "  ·  hardware decode" : "  ·  4K sharpen";
+        }
+#endif
+        if (p->src_w == tw && p->src_h == th) snprintf(size, sizeof size, "%dx%d%s", tw, th, how);
+        else snprintf(size, sizeof size, "%dx%d → %dx%d%s", p->src_w, p->src_h, tw, th, how);
         snprintf(p->perf, sizeof p->perf,
                  "%s  ·  frames %d/%d  ·  draw %.0f ms  ·  buffer %.0f s  ·  %d dropped  ·  %d threads%s",
                  size, fq_count(&p->fq), FRAME_QUEUE, p->draw_ms, buffered_s(p), p->dropped,
@@ -564,7 +616,7 @@ static void draw_picture_panel(Player *p) {
     const int pad = 36, row_h = 86, title_h = 64, hint_h = 40;
     static int hint_w; /* the help lines' width, known after the first draw */
     int w = hint_w + 2 * pad > 620 ? hint_w + 2 * pad : 620;
-    SDL_Rect box = {SCREEN_W - 80 - w, 60, w, pad + title_h + PIC_COUNT * row_h + 16 + 2 * hint_h + pad - 8};
+    SDL_Rect box = {SCREEN_W - 80 - w, 60, w, pad + title_h + pic_rows(p) * row_h + 16 + 2 * hint_h + pad - 8};
     SDL_SetRenderDrawColor(r, 15, 17, 21, 235);
     SDL_RenderFillRect(r, &box);
     SDL_SetRenderDrawColor(r, 90, 169, 255, 255);
@@ -572,7 +624,7 @@ static void draw_picture_panel(Player *p) {
     osd_text_col(p, OSD_PIC_TITLE, "Picture", box.x + pad, box.y + pad - 8, 0, fg);
 
     int x0 = box.x + pad, x1 = box.x + box.w - pad, y = box.y + pad + title_h;
-    for (int i = 0; i < PIC_COUNT; i++, y += row_h) {
+    for (int i = 0; i < pic_rows(p); i++, y += row_h) {
         int v = p->pic[i], sel = i == p->adj_row;
         if (sel) {
             SDL_SetRenderDrawColor(r, 255, 255, 255, 22);
@@ -582,6 +634,7 @@ static void draw_picture_panel(Player *p) {
         }
         char val[24];
         if (i == PIC_BRIGHTNESS) snprintf(val, sizeof val, "%+d", v);
+        else if (i == PIC_SHARPEN && v == 0) snprintf(val, sizeof val, "Off");
         else snprintf(val, sizeof val, "%d %%", v);
         osd_text_col(p, OSD_PIC + i, pic_def[i].name, x0, y, 0, fg);
         osd_text_col(p, OSD_PIC_VAL + i, val, x1, y, 1, fg);
@@ -644,8 +697,55 @@ static void draw_osd(Player *p) {
     }
 }
 
+#ifdef FLEX_APP
+/* redraw_big puts the frame on the 4K screen. The OSD is drawn as always, but
+ * into a texture of its own, and laid over the picture from there. */
+static void redraw_big(Player *p) {
+    Uint64 t0 = SDL_GetPerformanceCounter();
+    const AVFrame *f = p->big;
+    int m = matrix(f);
+    Hw4kShow s = {.saturation = p->pic[PIC_SATURATION], .brightness = p->pic[PIC_BRIGHTNESS],
+                  .contrast = p->pic[PIC_CONTRAST], .sharpen = p->pic[PIC_SHARPEN], .full_range = full_range(f),
+                  .matrix = m == SWS_CS_ITU709 ? 0 : m == SWS_CS_BT2020 ? 2 : 1};
+    if (hw4k_is_frame(f)) { /* fitted to the picture's place */
+        s.x = 2 * p->dst.x, s.y = 2 * p->dst.y, s.w = 2 * p->dst.w, s.h = 2 * p->dst.h;
+    } else { /* exactly doubled, centred on its place */
+        s.w = 2 * f->width, s.h = 2 * f->height;
+        s.x = 2 * p->dst.x + (p->dst.w - f->width), s.y = 2 * p->dst.y + (p->dst.h - f->height);
+    }
+    s.x &= ~1, s.y &= ~1; /* chroma covers two pixels */
+    if (osd_visible(p) && p->osd_tex && p->osd_px) {
+        SDL_SetRenderTarget(p->ren, p->osd_tex);
+        SDL_SetRenderDrawBlendMode(p->ren, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(p->ren, 0, 0, 0, 0);
+        SDL_RenderClear(p->ren);
+        draw_osd(p);
+        if (SDL_RenderReadPixels(p->ren, NULL, SDL_PIXELFORMAT_ARGB8888, p->osd_px, SCREEN_W * 4) == 0)
+            s.overlay = p->osd_px;
+        SDL_SetRenderTarget(p->ren, NULL);
+    }
+    average(&p->render_ms, ms_since(t0));
+    Uint64 t1 = SDL_GetPerformanceCounter();
+    double took = hw4k_present(f, &s);
+    if (took >= 0) {
+        average(&p->convert_ms, took);
+    } else { /* refused: back to the 1080p screen for what the CPU decodes */
+        bb_log("player: the 4K screen refused a %dx%d picture", f->width, f->height);
+        p->screen4k = 0;
+        av_frame_unref(p->big);
+    }
+    average(&p->present_ms, ms_since(t1));
+}
+#endif
+
 /* redraw shows the current frame (letterboxed) plus the OSD. */
 static void redraw(Player *p) {
+#ifdef FLEX_APP
+    if (on_big(p)) {
+        redraw_big(p);
+        return;
+    }
+#endif
     Uint64 t0 = SDL_GetPerformanceCounter();
     SDL_SetRenderDrawColor(p->ren, 0, 0, 0, 255);
     SDL_RenderClear(p->ren);
@@ -806,7 +906,7 @@ static void handle_events(Player *p) {
                 continue;
             }
             if (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
-                p->adj_row = (p->adj_row + (b == SDL_CONTROLLER_BUTTON_DPAD_UP ? PIC_COUNT - 1 : 1)) % PIC_COUNT;
+                p->adj_row = (p->adj_row + (b == SDL_CONTROLLER_BUTTON_DPAD_UP ? pic_rows(p) - 1 : 1)) % pic_rows(p);
                 if (p->paused) redraw(p);
                 continue;
             }
@@ -1023,8 +1123,15 @@ static AVFrame *to_display(Player *p, AVFrame *in, AVFrame *out) {
     int w = SDL_AtomicGet(&p->want_w), h = SDL_AtomicGet(&p->want_h);
     if (w <= 0 || h <= 0) w = in->width, h = in->height; /* not laid out yet */
 
-    int key[10] = {in->width, in->height, in->format, w, h, matrix(in), full_range(in),
-                   p->pic[PIC_SATURATION], p->pic[PIC_BRIGHTNESS], p->pic[PIC_CONTRAST]};
+    /* For the 4K screen the picture stays YUV at the size laid out (colour,
+     * the panel's settings and the doubling happen there); one that already
+     * is that goes as it came. */
+    int big = big_wanted(p);
+    if (big && in->width == w && in->height == h && (in->format == AV_PIX_FMT_YUV420P || in->format == AV_PIX_FMT_YUVJ420P))
+        return in;
+    int key[11] = {in->width, in->height, in->format, w, h, matrix(in), full_range(in),
+                   p->pic[PIC_SATURATION], p->pic[PIC_BRIGHTNESS], p->pic[PIC_CONTRAST], big};
+    if (big) key[7] = key[8] = key[9] = 0; /* not this converter's business */
     if (!p->vsws || memcmp(key, p->vsws_key, sizeof key) != 0) {
         sws_freeContext(p->vsws);
         p->vsws = sws_alloc_context();
@@ -1033,7 +1140,7 @@ static AVFrame *to_display(Player *p, AVFrame *in, AVFrame *out) {
         av_opt_set_int(p->vsws, "src_format", in->format, 0);
         av_opt_set_int(p->vsws, "dstw", w, 0);
         av_opt_set_int(p->vsws, "dsth", h, 0);
-        av_opt_set_int(p->vsws, "dst_format", AV_PIX_FMT_BGRA, 0); /* SDL's ARGB8888 in memory order */
+        av_opt_set_int(p->vsws, "dst_format", big ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_BGRA, 0); /* BGRA: SDL's ARGB8888 in memory order */
         /* A smaller picture is scaled with Lanczos and full-resolution chroma
          * both ways (sharper colour edges than the default). One already the
          * screen's size (every 1080p stream) only needs YUV to RGB: FFmpeg's
@@ -1053,9 +1160,13 @@ static AVFrame *to_display(Player *p, AVFrame *in, AVFrame *out) {
         }
         /* the picture panel's settings ride along in the same conversion
          * (16.16 fixed point; brightness as a percentage of full scale) */
-        sws_setColorspaceDetails(p->vsws, sws_getCoefficients(matrix(in)), full_range(in),
-                                 sws_getCoefficients(SWS_CS_DEFAULT), 1, p->pic[PIC_BRIGHTNESS] * 65536 / 100,
-                                 p->pic[PIC_CONTRAST] * 65536 / 100, p->pic[PIC_SATURATION] * 65536 / 100);
+        if (big)
+            sws_setColorspaceDetails(p->vsws, sws_getCoefficients(matrix(in)), full_range(in),
+                                     sws_getCoefficients(matrix(in)), full_range(in), 0, 1 << 16, 1 << 16);
+        else
+            sws_setColorspaceDetails(p->vsws, sws_getCoefficients(matrix(in)), full_range(in),
+                                     sws_getCoefficients(SWS_CS_DEFAULT), 1, p->pic[PIC_BRIGHTNESS] * 65536 / 100,
+                                     p->pic[PIC_CONTRAST] * 65536 / 100, p->pic[PIC_SATURATION] * 65536 / 100);
         memcpy(p->vsws_key, key, sizeof key);
         static const char *names[] = {[SWS_CS_ITU709] = "BT.709", [SWS_CS_FCC] = "FCC", [SWS_CS_ITU601] = "BT.601",
                                       [SWS_CS_SMPTE240M] = "SMPTE 240M", [SWS_CS_BT2020] = "BT.2020"};
@@ -1063,15 +1174,15 @@ static AVFrame *to_display(Player *p, AVFrame *in, AVFrame *out) {
                 av_get_pix_fmt_name(in->format), names[matrix(in)] ? names[matrix(in)] : "?",
                 full_range(in) ? "full" : "limited", w, h, same ? "unscaled" : "Lanczos");
     }
-    out->format = AV_PIX_FMT_BGRA;
+    out->format = big ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_BGRA;
     out->width = w;
     out->height = h;
     /* Each picture is 8 MB and lives a fraction of a second; a fresh one per
      * frame, freed between the read-ahead's small long-lived packets, kept
      * malloc taking new memory from the system (1.1 GB for 61 MB read
      * ahead). A pool hands the same few back. */
-    int linesize = FFALIGN(w * 4, 64);
-    size_t need = (size_t)linesize * h + 64;
+    int linesize = FFALIGN(big ? w : w * 4, 64), chroma_h = (h + 1) / 2;
+    size_t need = (size_t)linesize * h + (big ? (size_t)linesize * chroma_h : 0) + 64;
     if (!p->rgb_pool || p->rgb_pool_size != need) {
         av_buffer_pool_uninit(&p->rgb_pool); /* pictures still out go back to free memory */
         p->rgb_pool = av_buffer_pool_init(need, NULL);
@@ -1080,16 +1191,56 @@ static AVFrame *to_display(Player *p, AVFrame *in, AVFrame *out) {
     if (!out->buf[0] && p->rgb_pool && (out->buf[0] = av_buffer_pool_get(p->rgb_pool))) {
         out->data[0] = out->buf[0]->data;
         out->linesize[0] = linesize;
+        if (big) {
+            out->data[1] = out->data[0] + (size_t)linesize * h;
+            out->data[2] = out->data[1] + (size_t)(linesize / 2) * chroma_h;
+            out->linesize[1] = out->linesize[2] = linesize / 2;
+        }
     } /* else sws_scale_frame allocates one */
     if (sws_scale_frame(p->vsws, out, in) < 0) {
         av_frame_unref(out);
         return in;
     }
     av_frame_copy_props(out, in);
+    if (big) { /* the 4K screen reads these off the frame; say what the source's size implied */
+        int m = matrix(in);
+        out->colorspace = m == SWS_CS_ITU709 ? AVCOL_SPC_BT709 : m == SWS_CS_BT2020 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_SMPTE170M;
+        out->color_range = full_range(in) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    }
     return out;
 }
 
+#ifdef FLEX_APP
+/* decode_hw is decode_video for the hardware decoder: its pictures go to the
+ * frame queue as they are. */
+static void decode_hw(Player *p, AVPacket *pkt, AVFrame *frame, int serial) {
+    Uint64 t0 = SDL_GetPerformanceCounter();
+    hw4k_send(p->hw, pkt);
+    p->decode_acc += ms_since(t0);
+    while (hw4k_receive(p->hw, frame)) {
+        average(&p->decode_ms, p->decode_acc);
+        p->decode_acc = 0;
+        if (frame->width != p->src_w || frame->height != p->src_h) {
+            p->sar = frame->sample_aspect_ratio.num && frame->sample_aspect_ratio.den ? av_q2d(frame->sample_aspect_ratio) : 1.0;
+            p->src_bt709 = matrix(frame) == SWS_CS_ITU709;
+            p->src_h = frame->height;
+            p->src_w = frame->width;
+        }
+        double pts = frame->pts == AV_NOPTS_VALUE ? p->dec_last_pts : frame->pts * p->vtb - p->start;
+        p->dec_last_pts = pts;
+        if (pts >= p->drop_before - 0.05) fq_put(p, frame, pts, serial);
+        else av_frame_unref(frame); /* decoding up to a seek target */
+    }
+}
+#endif
+
 static void decode_video(Player *p, AVPacket *pkt, AVFrame *frame, AVFrame *scaled, int serial) {
+#ifdef FLEX_APP
+    if (p->hw) {
+        decode_hw(p, pkt, frame, serial);
+        return;
+    }
+#endif
     if (p->want_fast_decode != p->fast_decode) { /* switched by the main thread, either way */
         p->fast_decode = p->want_fast_decode;
         p->vdec->skip_loop_filter = p->fast_decode ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
@@ -1124,6 +1275,9 @@ static int video_thread(void *arg) {
     PktNode *n;
     while ((n = pq_get(p, &p->vq))) {
         if (n->marker == MARK_FLUSH) {
+#ifdef FLEX_APP
+            if (p->hw) hw4k_flush(p->hw);
+#endif
             avcodec_flush_buffers(p->vdec);
         } else if (n->marker == MARK_EOF) {
             decode_video(p, NULL, frame, scaled, n->serial); /* drain */
@@ -1218,6 +1372,16 @@ static int open_decoder(AVFormatContext *fmt, enum AVMediaType type, AVCodecCont
 
 static void upload_frame(Player *p, AVFrame *f) {
     if (p->src_w != p->laid_w || p->src_h != p->laid_h) layout(p); /* a new picture size */
+#ifdef FLEX_APP
+    if (p->big) { /* the 4K screen takes hardware pictures, and the CPU's while it is wanted */
+        av_frame_unref(p->big);
+        if (hw4k_is_frame(f) ||
+            (big_wanted(p) && (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) && f->width <= 3840)) {
+            av_frame_ref(p->big, f);
+            return;
+        }
+    }
+#endif
     int rgb = f->format == AV_PIX_FMT_BGRA; /* what to_display makes; YUV only if it failed */
     Uint32 fmt = rgb ? SDL_PIXELFORMAT_ARGB8888 : SDL_PIXELFORMAT_IYUV;
     if (!p->tex || p->tex_w != f->width || p->tex_h != f->height || p->tex_fmt != fmt) {
@@ -1371,7 +1535,7 @@ static int show_next(Player *p) {
     if (clock_s(p) < pts - 0.005 && !audio_dry(p, pts)) return 0;
     p->dry_since = 0;
     p->last_pts = pts;
-    if (p->tex && clock_s(p) - pts > LATE_DROP_S && p->drops_in_row < MAX_DROPS_IN_ROW) {
+    if ((p->tex || on_big(p)) && clock_s(p) - pts > LATE_DROP_S && p->drops_in_row < MAX_DROPS_IN_ROW) {
         note_drop(p); /* behind the clock: skip drawing this one to catch up */
         fq_pop(&p->fq);
         return 1;
@@ -1468,7 +1632,7 @@ PlayResult player_play(SDL_Renderer *ren, const PlayOpts *o) {
     if (p.volume < 0 || p.volume > VOLUME_MAX) p.volume = 100;
     for (int i = 0; i < PIC_COUNT; i++) {
         int v = o->picture[i];
-        p.pic[i] = v >= pic_def[i].min && v <= pic_def[i].max && (v || i == PIC_BRIGHTNESS) ? v : pic_def[i].neutral;
+        p.pic[i] = v >= pic_def[i].min && v <= pic_def[i].max && (v || i == PIC_BRIGHTNESS || i == PIC_SHARPEN) ? v : pic_def[i].neutral;
     }
     PlayResult res = {.position = -1, .seek_to = -1};
     pq_init(&p.vq);
@@ -1509,6 +1673,18 @@ PlayResult player_play(SDL_Renderer *ren, const PlayOpts *o) {
         p.src_h = p.vdec->height;
         layout(&p);
     }
+#ifdef FLEX_APP
+    p.screen4k = hw4k_screen_ready();
+    if (p.screen4k) {
+        p.hw = hw4k_open(p.fmt->streams[p.vidx]);
+        p.big = av_frame_alloc();
+        p.osd_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
+        p.osd_px = malloc((size_t)SCREEN_W * SCREEN_H * 4);
+        bb_log("player: 4K screen; %s", p.hw ? "the hardware decodes" : p.pic[PIC_SHARPEN] > 0
+                                                                           ? "the CPU decodes, scaled up and sharpened here"
+                                                                           : "off for this picture (4K sharpen is Off)");
+    }
+#endif
 
     SDL_AudioSpec want = {.freq = AUDIO_RATE, .format = AUDIO_S16SYS, .channels = AUDIO_CH, .samples = 1024,
                           .callback = audio_cb, .userdata = &p};
@@ -1587,6 +1763,13 @@ done:
     pq_destroy(&p.vq);
     pq_destroy(&p.aq);
     fq_destroy(&p.fq);
+#ifdef FLEX_APP
+    SDL_SetRenderTarget(ren, NULL);
+    av_frame_free(&p.big);
+    hw4k_close(p.hw);
+    if (p.osd_tex) SDL_DestroyTexture(p.osd_tex);
+    free(p.osd_px);
+#endif
     av_buffer_pool_uninit(&p.rgb_pool); /* after the frames holding its pictures */
     SDL_DestroyMutex(p.seek_mu);
     for (int i = 0; i < OSD_LINES; i++)

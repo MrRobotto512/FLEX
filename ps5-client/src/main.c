@@ -251,20 +251,21 @@ static int g_upscale, g_volume = 100;
 
 /* Picture adjustments (Options while playing): saturation, brightness,
  * contrast, one setting for everything, kept in picture.txt. */
-static int g_picture[PIC_COUNT] = {100, 0, 100};
+static int g_picture[PIC_COUNT] = {100, 0, 100, 50};
 
 static void load_picture(void) {
     FILE *f = fopen(PICTURE_FILE, "r");
     if (!f) return;
     int v[PIC_COUNT];
-    if (fscanf(f, "%d %d %d", &v[0], &v[1], &v[2]) == PIC_COUNT) memcpy(g_picture, v, sizeof v);
+    memcpy(v, g_picture, sizeof v); /* a file from before a setting was added keeps that one's default */
+    if (fscanf(f, "%d %d %d %d", &v[0], &v[1], &v[2], &v[3]) >= 3) memcpy(g_picture, v, sizeof v);
     fclose(f);
 }
 
 static void save_picture(void) {
     FILE *f = fopen(PICTURE_FILE, "w");
     if (!f) return;
-    fprintf(f, "%d %d %d\n", g_picture[0], g_picture[1], g_picture[2]);
+    fprintf(f, "%d %d %d %d\n", g_picture[0], g_picture[1], g_picture[2], g_picture[3]);
     fclose(f);
 }
 

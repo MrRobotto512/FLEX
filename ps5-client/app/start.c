@@ -111,11 +111,16 @@ int __wrap_sceKernelMapDirectMemory(void **addr, size_t len, int prot, int flags
     return r;
 }
 
+static int video_out = -1;
+
 int __wrap_sceVideoOutOpen(int user, int bus, int index, const void *param) {
     int h = __real_sceVideoOutOpen(user, bus, index, param);
     if (h < 0) bb_log("FLEX: sceVideoOutOpen failed (0x%08x)", (unsigned)h);
+    else video_out = h; /* SDL's; the 4K screen is registered beside its buffers (hw4k.c) */
     return h;
 }
+
+int app_video_out(void) { return video_out; }
 
 /* The rest of what FLEX calls in the system modules, for app_unbound. */
 #define CHECKED(X)                                                                                      \

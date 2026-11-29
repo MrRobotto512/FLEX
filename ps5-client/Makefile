@@ -107,7 +107,7 @@ APP_KIT  ?= $(HOME)/ps5-app-kit
 APP_ID   ?= PPSA84840
 APP_NAME ?= FLEX
 APP_OUT  := build/app/$(APP_ID)
-APP_OBJS := $(patsubst %.c,build/app/obj/%.o,$(SRCS) app/start.c app/heap.c)
+APP_OBJS := $(patsubst %.c,build/app/obj/%.o,$(SRCS) app/start.c app/heap.c app/hw4k.c)
 APP_TOOL := $(APP_KIT)/build/host/ps5-native-tool
 # The payload's libraries, minus compiler-only flags, then the system
 # modules (the app's own libkernel, not the web one the payload borrows).
@@ -123,6 +123,12 @@ APP_WRAP := sceKeyboardInit sceKeyboardOpen sceKeyboardClose sceKeyboardReadStat
             sceKernelAllocateMainDirectMemory sceKernelMapDirectMemory sceVideoOutOpen \
             malloc calloc realloc posix_memalign free
 APP_LDFLAGS ?=
+# The console's video decoder has no stub in the payload SDK; ours carries its names.
+APP_VDEC := build/app/stubs/libSceVideodec2.so
+
+$(APP_VDEC): app/stubs/videodec2.c
+	@mkdir -p $(dir $@)
+	$(CC) -shared -nostdlib -fPIC -Wl,-soname,libSceVideodec2.sprx -o $@ $<
 
 app: $(APP_OUT)/eboot.bin
 
@@ -140,9 +146,9 @@ build/app/id-$(APP_ID):
 
 $(APP_OBJS): app/app.h
 
-build/app/pie.elf: $(APP_OBJS) app/symbols.map
+build/app/pie.elf: $(APP_OBJS) app/symbols.map $(APP_VDEC)
 	$(LD) -T $(APP_KIT)/tooling/native/ps5-pie.ld --version-script app/symbols.map -e _start $(addprefix --wrap=,$(APP_WRAP)) $(APP_LDFLAGS) -o $@ \
-	    $(APP_OBJS) --start-group $(APP_LIBS) --end-group --as-needed $(APP_SYS) -lc
+	    $(APP_OBJS) --start-group $(APP_LIBS) --end-group $(APP_VDEC) -lSceSysmodule --as-needed $(APP_SYS) -lc
 
 APP_ART  := app/sce_sys/icon0.png app/sce_sys/pic0.dds app/sce_sys/pic1.dds
 
@@ -153,7 +159,7 @@ APP_ART  := app/sce_sys/icon0.png app/sce_sys/pic0.dds app/sce_sys/pic1.dds
 CONTENT_VERSION := $(shell echo '$(VERSION)' | awk -F'[.-]' '{printf "%02d.%03d.%03d", $$1+1, $$2, $$3}')
 
 $(APP_OUT)/eboot.bin: build/app/pie.elf app/sce_sys/param.json $(APP_ART)
-	$(APP_TOOL) link --in $< --out build/app/eboot.elf --stub-dir $(PS5_SYSROOT)/lib \
+	$(APP_TOOL) link --in $< --out build/app/eboot.elf --stub-dir $(PS5_SYSROOT)/lib --stub $(APP_VDEC) \
 	    --module-sdk 0x02000009 --companion-sdk 0x08050001 --file-name eboot.elf
 	rm -rf $(APP_OUT)
 	mkdir -p $(APP_OUT)/sce_module $(APP_OUT)/sce_sys $(APP_OUT)/assets
